@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Portadas, fotos e información de Last.fm, Deezer y Wikidata para la pestaña «Portadas».
+"""Portadas, fotos e información para la pestaña «Portadas»: bases de datos propias, Last.fm, Deezer y Wikidata.
 
 Uso (desde la carpeta del libro): python3 -I tools/covers.py [--retry]
 
 Es el mismo fichero en todas las webs de Music_Books. Lee los discos y canciones
 cargando con node los <script src="data/…"> de index.html (el espacio de nombres
 se detecta solo: el objeto global con `genres`) y, para cada uno:
+  - lo primero, la portada, la foto y el MBID que ya tengan las bases de datos propias
+    (mb_proxy, /local/...; MB_BASE_URL, por defecto http://127.0.0.1:8800/ws/2);
   - portada e información: Last.fm album.getInfo (y track.getInfo si no es un
     álbum o no tiene portada), con Deezer como respaldo de la portada;
   - para cada artista: biografía de Last.fm (en español si existe; si no, en
@@ -16,7 +18,7 @@ se detecta solo: el objeto global con `genres`) y, para cada uno:
 Necesita la variable de entorno LASTFM_API_KEY. Todo lo consultado se guarda en
 la base SQLite común ../music.db (tablas `release` y `artist`, clave = nombre en
 minúsculas; otra ruta con MUSIC_DB), así que cada libro nuevo solo consulta lo que
-ningún otro libro trajo ya (--retry repite lo que no se encontró). Genera
+ningún otro libro trajo ya (--retry repite lo que no se encontró y lo que quedó sin información). Genera
 data/covers.js como window.<ESPACIO>_COVERS con lo que usa este libro.
 """
 import html
@@ -37,6 +39,9 @@ from pathlib import Path
 
 UA = 'MusicBooks/1.0 (static book timelines; https://github.com/)'
 KEY = os.environ.get('LASTFM_API_KEY', '')
+OWN = re.sub(r'/ws/2/?$', '', os.environ.get('MB_BASE_URL') or 'http://127.0.0.1:8800/ws/2')
+# Last.fm cerró su API gratuita (dic. 2026): lastfm_compat da lo mismo desde pepecono.
+LASTFM = os.environ.get('LASTFM_API_URL') or 'http://192.168.1.133:8770/2.0/'
 # Base común a todas las webs de Music_Books (los libros comparten muchos artistas y discos).
 DB = Path(os.environ.get('MUSIC_DB') or Path(__file__).resolve().parents[2] / 'music.db')
 NOIMG = '2a96cbd8b46e442fc41c2b86b821562f'      # estrella gris de Last.fm (sin imagen)
@@ -82,7 +87,7 @@ RATES = {'lastfm': Rate(5), 'deezer': Rate(8), 'wikidata': Rate(3)}
 
 
 def get(url, service, data=None):
-    for attempt in range(4):
+    for attempt in range(2 if service == 'lastfm' else 4):   # lastfm_compat ya reintenta por su cuenta
         RATES[service].wait()
         req = urllib.request.Request(url, data=data, headers={'User-Agent': UA, 'Accept': 'application/json'})
         try:
@@ -98,9 +103,22 @@ def get(url, service, data=None):
     return None
 
 
+def own(que, **args):
+    """Lo que ya saben las bases de datos propias (mb_proxy). No sale a Internet; {} si no está o no contesta."""
+    try:
+        with urllib.request.urlopen(f'{OWN}/local/{que}?' + urllib.parse.urlencode(args), timeout=5) as r:
+            return json.loads(r.read().decode())
+    except (OSError, ValueError):
+        return {}
+
+
+def own_url(ficha, tipo):
+    return next(iter((ficha.get('enlaces') or {}).get(tipo) or []), '')
+
+
 def lastfm(method, **params):
     q = urllib.parse.urlencode({'method': method, 'api_key': KEY, 'format': 'json', 'autocorrect': 1, **params})
-    d = get('https://ws.audioscrobbler.com/2.0/?' + q, 'lastfm')
+    d = get(LASTFM + '?' + q, 'lastfm')
     return None if not d or 'error' in d else d
 
 
@@ -189,6 +207,11 @@ def release(a, t, kind):
                    'album': al.get('title', ''), 'lis': int(tr.get('listeners') or 0), 'tags': tags(tr),
                    'wiki': wiki, 'lang': lang}
             break
+    for que in {'a': ['disco'], 's': ['cancion']}.get(kind, ['disco', 'cancion']) if not rec or not rec['img'] else []:
+        f = own(que, artist=artist, title=t)
+        if own_url(f, 'portada'):
+            extra = {'img': own_url(f, 'portada'), 'src': 'propia', 'dz': own_url(f, 'deezer')}
+            return {**(rec or {'kind': 'album' if que == 'disco' else 'track'}), **extra}
     if not rec or not rec['img']:
         dz = deezer_cover('' if VARIOUS.match(a) else a, t, kind)
         if dz:
@@ -198,12 +221,14 @@ def release(a, t, kind):
 
 # ---------- Artistas ----------
 def artist_lastfm(name):
+    f = own('artista', artist=name)
+    mbid = '' if f.get('ambiguo') else f.get('mbid') or ''
     d = lastfm('artist.getinfo', artist=name)
     if not d:
-        return {'miss': 1}
+        return {'name': name, 'mbid': mbid} if mbid else {'miss': 1}
     ar = d['artist']
     bio, lang = wiki_es_en('artist.getinfo', ar, 'bio', artist=name)
-    return {'name': ar.get('name', name), 'mbid': ar.get('mbid', ''), 'url': ar.get('url', ''),
+    return {'name': ar.get('name', name), 'mbid': mbid or ar.get('mbid', ''), 'url': ar.get('url', ''),
             'lis': int((ar.get('stats') or {}).get('listeners') or 0), 'tags': tags(ar), 'bio': bio, 'lang': lang}
 
 
@@ -265,6 +290,15 @@ def wikidata_entities(qids):
             wp = {k[:2]: s['url'] for k, s in e.get('sitelinks', {}).items()}
             out[qid] = {'links': links, 'wp': wp}
     return out
+
+
+def artist_photo(name):
+    """(foto, origen): la que ya tengan las bases propias o, si no, la de Deezer."""
+    pic = own_url(own('artista', artist=name), 'foto')
+    if pic:
+        return pic, 'propia'
+    pic = deezer_artist(name)
+    return pic, 'deezer' if pic else ''
 
 
 def deezer_artist(name):
@@ -331,8 +365,10 @@ def main(*flags):
         old.unlink()
 
     retry = '--retry' in flags
+    # Sin nada, o solo con la portada de las bases propias porque Last.fm no contestó
+    sin_info = lambda r: 'miss' in r or (r.get('src') == 'propia' and not r.get('url'))
     key = lambda t: f"{t['a']}|{t['t']}"
-    todo = [t for t in tracks if not R.get(key(t)) or (retry and 'miss' in R.get(key(t)))]
+    todo = [t for t in tracks if not R.get(key(t)) or (retry and sin_info(R.get(key(t))))]
     print(f'{ns}: {len(tracks)} discos, {len(todo)} no están en {DB.name}', flush=True)
 
     def do_release(i_t):
@@ -375,12 +411,12 @@ def main(*flags):
             A.put(n, rec)
         save()
         no_photo = [n for n, r in pending.items() if not r['img']]
-        print(f'Fotos de Deezer para {len(no_photo)} artistas', flush=True)
+        print(f'Fotos propias o de Deezer para {len(no_photo)} artistas', flush=True)
 
         def do_photo(n):
-            pic = deezer_artist(n)
+            pic, src = artist_photo(n)
             if pic:
-                A.put(n, {**pending[n], 'img': pic, 'isrc': 'deezer'})
+                A.put(n, {**pending[n], 'img': pic, 'isrc': src})
         with ThreadPoolExecutor(4) as ex:
             list(ex.map(do_photo, no_photo))
         save()

@@ -197,8 +197,8 @@ window.Portadas = function (cfg) {
       ${!same && where(r) ? `<div class="fine">En el libro: ${where(r)}</div>` : ''}${videoOr(r)}</div>`;
     $('#detail').innerHTML = `
       <div class="cvpics" data-k="${esc(g.id)}">
-        <figure>${g.img ? `<img src="${esc(big(g.img))}" alt="Portada">` : ph(g)}<figcaption>Portada${C.src === 'deezer' ? ' · Deezer' : g.img ? ' · Last.fm' : ''}</figcaption></figure>
-        ${A.img ? `<figure class="art"><img src="${esc(A.img)}" alt="${esc(g.a)}"><figcaption>${esc(g.a)} · ${A.isrc === 'commons' ? 'Wikimedia Commons' : 'Deezer'}</figcaption></figure>` : ''}
+        <figure>${g.img ? `<img src="${esc(big(g.img))}" alt="Portada">` : ph(g)}<figcaption>Portada${C.src === 'propia' ? '' : C.src === 'deezer' ? ' · Deezer' : g.img ? ' · Last.fm' : ''}</figcaption></figure>
+        ${A.img ? `<figure class="art"><img src="${esc(A.img)}" alt="${esc(g.a)}"><figcaption>${esc(g.a)}${A.isrc === 'propia' ? '' : A.isrc === 'commons' ? ' · Wikimedia Commons' : ' · Deezer'}</figcaption></figure>` : ''}
       </div>
       <h2>${esc(g.t)}</h2>
       <div class="aka"><b>${esc(g.a)}</b>${g.y ? ` · ${g.y}` : ''}${kind ? ` · ${kind}` : ''}${!multi && g.isKey ? ` · <span class="star">★</span> ${esc(cfg.keyName || 'destacado')}` : ''}</div>

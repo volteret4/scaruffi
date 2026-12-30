@@ -8,7 +8,8 @@ Es el mismo fichero en todas las webs de Music_Books. Para cada artista de los d
 publicación de tipo álbum, con el año de la primera edición. El artista se identifica por su MBID,
 el que guardó tools/covers.py en music.db (de Wikidata o de Last.fm; se acepta el primero cuyo
 nombre en MusicBrainz coincide con el del libro) o, si no hay, buscándolo por el nombre.
-MusicBrainz admite una consulta por segundo: unos mil artistas tardan unos veinte minutos.
+Primero se miran las bases de datos propias; las demás consultas van por mb_proxy (MB_BASE_URL, por defecto http://127.0.0.1:8800/ws/2), que pone el ritmo
+de una por segundo y cachea: unos mil artistas nuevos tardan unos veinte minutos.
 
 Todo se guarda en la tabla `discog` de la base común ../music.db (clave = nombre en minúsculas),
 con todos los álbumes y sus tipos secundarios, así que cada libro nuevo solo consulta los artistas
@@ -34,7 +35,8 @@ from pathlib import Path
 
 UA = 'MusicBooks/1.0 (static book timelines; https://github.com/)'
 DB = Path(os.environ.get('MUSIC_DB') or Path(__file__).resolve().parents[2] / 'music.db')
-API = 'https://musicbrainz.org/ws/2/'
+# Siempre a través de mb_proxy (~/gits/pollo/mb_proxy): pone el ritmo, cachea y evita el baneo por IP.
+API = os.environ.get('MB_BASE_URL', 'http://127.0.0.1:8800/ws/2').rstrip('/') + '/'
 PAGES = 5                    # como mucho 500 álbumes por artista
 COMPILATION = re.compile(r'\b(best of|greatest|essentials?|collection|anthology|the complete|very best|'
                          r'definitive|gold|retrospective|hits|masters of|portrait of|the story of|the legendary|'
@@ -57,18 +59,15 @@ for (const g of ctx[ns].genres.values()) for (const t of g.tracks) artists.add(t
 console.log(JSON.stringify({ ns, artists: [...artists] }));
 """
 
-_last = [0.0]
 
 
 def get(path, **params):
-    """Una consulta a MusicBrainz, respetando su límite de una por segundo."""
+    """Una consulta a MusicBrainz por mb_proxy (el proxy pone el ritmo y la caché)."""
     url = API + path + '?' + urllib.parse.urlencode({**params, 'fmt': 'json'})
     for attempt in range(4):
-        time.sleep(max(0.0, _last[0] + 1.05 - time.monotonic()))
-        _last[0] = time.monotonic()
         req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': 'application/json'})
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=180) as r:
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504):
@@ -89,6 +88,23 @@ def norm(s):
 
 def dbkey(name):
     return re.sub(r'\s+', ' ', name).strip().lower()
+
+
+def own_albums(name, mbid):
+    """Los álbumes que ya tienen guardados las bases propias (mb_proxy, /local/discografia); [] si no están."""
+    if norm(name) in ('various', 'variousartists', 'varios', 'variosartistas'):
+        return []
+    url = re.sub(r'/ws/2/$', '', API) + '/local/discografia?' + urllib.parse.urlencode({'artist': name})
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            d = json.loads(r.read().decode())
+    except (OSError, ValueError):
+        return []
+    if mbid and d.get('mbid') != mbid:   # otro artista con el mismo nombre
+        return []
+    return d['mbid'], [[g['title'], int(g['first-release-date'][:4]) if g['first-release-date'][:4].isdigit() else None,
+                        ','.join(g.get('secondary-types') or [])]
+                       for g in d['release-groups'] if g.get('primary-type') == 'Album']
 
 
 def albums(mbid):
@@ -122,6 +138,10 @@ def search(name):
 
 
 def lookup(name, rec):
+    ids = candidates(rec)
+    own = own_albums(name, ids[0] if ids else '')
+    if own and own[1]:
+        return {'mbid': own[0], 'name': name, 'albums': own[1]}
     tried, empty = set(), None
     for source in (lambda: candidates(rec), lambda: search(name)):
         for mbid in source():
